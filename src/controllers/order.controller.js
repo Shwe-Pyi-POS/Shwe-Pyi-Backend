@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import moment from "moment-timezone";
 import Order from "../models/orders.model.js";
 import StorefrontInventory from "../models/storefrontInventory.model.js";
 import LocationProfile from "../models/locationProfile.model.js";
@@ -1173,6 +1174,24 @@ export const getOrdersByStorefrontId = asyncErrorHandler(
   },
 );
 
+function checkItemEditAccess(order, req) {
+  if (req.user.role === "cashier") {
+    const today = moment.tz("Asia/Yangon");
+    if (!order.createdAt || !today.isSame(order.createdAt, "day")) {
+      throw new CustomError(403, "Cashiers can only edit items on today's orders.");
+    }
+    if (req.body.transportFee != null && req.body.transportFee !== order.transportFee) {
+      throw new CustomError(403, "Cannot change the transport fee through an item edit.");
+    }
+  }
+
+  // The form contains absolute totals. Never apply stale totals after a transaction retry.
+  const { expectedVersion } = req.body;
+  if (expectedVersion != null && expectedVersion !== (order.__v ?? 0)) {
+    throw new CustomError(409, "The order has changed. Review the latest order and try again.");
+  }
+}
+
 // Add order items to existing order
 export const addOrderItems = asyncErrorHandler(async (req, res, next) => {
   const { orderId } = req.params;
@@ -1249,8 +1268,7 @@ export const addOrderItems = asyncErrorHandler(async (req, res, next) => {
   const session = await mongoose.startSession();
 
   try {
-    // Start transaction
-    await session.withTransaction(async () => {
+    const updatedOrder = await session.withTransaction(async () => {
       // 1. Validate order exists and is not deleted
       const order = await Order.findById(orderId).session(session);
 
@@ -1269,6 +1287,8 @@ export const addOrderItems = asyncErrorHandler(async (req, res, next) => {
           `Cannot add items to order with status '${order.orderStatus}'. Only completed orders can be modified.`,
         );
       }
+
+      checkItemEditAccess(order, req);
 
       // 2. Get all unique inventory IDs to fetch in batch
       const inventoryIds = items.map(
@@ -1458,6 +1478,7 @@ export const addOrderItems = asyncErrorHandler(async (req, res, next) => {
       }
 
       // 7. Save order
+      order.increment();
       await order.save({ session });
 
       // 8. Populate references for response
@@ -1469,22 +1490,22 @@ export const addOrderItems = asyncErrorHandler(async (req, res, next) => {
       await order.populate("creditPersonId", "name phone");
       await order.populate("soldBy", "name role");
 
-      logActivity({
-        admin: req.user._id,
-        action: "add_items",
-        feature: "order",
-        description: `Added items to order ${order.orderNumber}`,
-        targetId: order._id,
-        targetModel: "Order",
-        ip: req.ip,
-      });
+      return order;
+    });
 
-      // 9. Send response
-      res.status(200).json({
-        success: true,
-        message: "Order items added successfully",
-        data: order,
-      });
+    logActivity({
+      admin: req.user._id,
+      action: "add_items",
+      feature: "order",
+      description: `Added items to order ${updatedOrder.orderNumber}`,
+      targetId: updatedOrder._id,
+      targetModel: "Order",
+      ip: req.ip,
+    });
+    res.status(200).json({
+      success: true,
+      message: "Order items added successfully",
+      data: updatedOrder,
     });
   } catch (error) {
     // Handle transaction errors
@@ -1589,8 +1610,7 @@ export const removeOrderItems = asyncErrorHandler(async (req, res, next) => {
   const session = await mongoose.startSession();
 
   try {
-    // Start transaction
-    await session.withTransaction(async () => {
+    const updatedOrder = await session.withTransaction(async () => {
       // 1. Validate order exists and is not deleted
       const order = await Order.findById(orderId).session(session);
 
@@ -1609,6 +1629,8 @@ export const removeOrderItems = asyncErrorHandler(async (req, res, next) => {
           `Cannot remove items from order with status '${order.orderStatus}'. Only completed orders can be modified.`,
         );
       }
+
+      checkItemEditAccess(order, req);
 
       // 2. Validate all items exist in order and check quantities before processing
       const itemsToProcess = [];
@@ -1738,6 +1760,7 @@ export const removeOrderItems = asyncErrorHandler(async (req, res, next) => {
       }
 
       // 9. Save order
+      order.increment();
       await order.save({ session });
 
       // 10. Populate references for response
@@ -1749,22 +1772,22 @@ export const removeOrderItems = asyncErrorHandler(async (req, res, next) => {
       await order.populate("creditPersonId", "name phone");
       await order.populate("soldBy", "name role");
 
-      logActivity({
-        admin: req.user._id,
-        action: "remove_items",
-        feature: "order",
-        description: `Removed items from order ${order.orderNumber}`,
-        targetId: order._id,
-        targetModel: "Order",
-        ip: req.ip,
-      });
+      return order;
+    });
 
-      // 11. Send response
-      res.status(200).json({
-        success: true,
-        message: "Order items removed successfully",
-        data: order,
-      });
+    logActivity({
+      admin: req.user._id,
+      action: "remove_items",
+      feature: "order",
+      description: `Removed items from order ${updatedOrder.orderNumber}`,
+      targetId: updatedOrder._id,
+      targetModel: "Order",
+      ip: req.ip,
+    });
+    res.status(200).json({
+      success: true,
+      message: "Order items removed successfully",
+      data: updatedOrder,
     });
   } catch (error) {
     // Handle transaction errors
