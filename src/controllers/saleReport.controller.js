@@ -714,89 +714,97 @@ export const getCreditSaleReportByStorefrontId = asyncErrorHandler(
   }
 );
 
-// Get product/stock sales statistics for a specific storefront or all storefronts
-export const getProductSalesReportByStorefrontId = asyncErrorHandler(
-  async (req, res, next) => {
-    const { storefrontId: requestedId, saleType } = req.query;
-    const isCashier = req.user.role === "cashier";
-    // Only cashiers without an assignment can choose a storefront or omit it for all.
-    const assignedId = isCashier ? req.user.locationId?.toString() : undefined;
-    if (assignedId && requestedId !== undefined && requestedId !== assignedId) {
-      return next(new CustomError(403, "Sale statistics require your assigned storefront."));
+// Statistics and their order drill-down must use the same permissions and filters.
+async function productSalesScope(req) {
+  const { storefrontId: requestedId, saleType } = req.query;
+  const isCashier = req.user.role === "cashier";
+  const assignedId = isCashier ? req.user.locationId?.toString() : undefined;
+  if (assignedId && requestedId !== undefined && requestedId !== assignedId) {
+    throw new CustomError(403, "Sale statistics require your assigned storefront.");
+  }
+
+  const storefrontId = assignedId ?? requestedId;
+  const filter = { isDeleted: false, orderStatus: "completed" };
+  let storefront = null;
+  if (storefrontId) {
+    if (!mongoose.isObjectIdOrHexString(storefrontId)) {
+      throw new CustomError(400, "Invalid storefront ID format");
     }
-    const storefrontId = assignedId ?? requestedId;
-
-    let storefront = null;
-
-    // If storefrontId is provided, validate and fetch storefront
-    if (storefrontId) {
-      // Validate storefrontId
-      if (!mongoose.Types.ObjectId.isValid(storefrontId)) {
-        return next(new CustomError(400, "Invalid storefront ID format"));
-      }
-
-      // Validate storefront exists
-      storefront = await LocationProfile.findOne({
-        _id: storefrontId,
-        type: "storefront",
-        ...(isCashier && { status: "active" }),
-        isDeleted: false,
-      });
-
-      if (!storefront) {
-        return next(new CustomError(404, "Storefront not found"));
-      }
-    }
-
-    // Build query filter
-    const filter = {
+    storefront = await LocationProfile.findOne({
+      _id: storefrontId,
+      type: "storefront",
+      ...(isCashier && { status: "active" }),
       isDeleted: false,
-      orderStatus: "completed", // Only include completed orders
-    };
-
-    // Add storefrontId filter only if provided
-    if (storefrontId) {
-      filter.storefrontId = new mongoose.Types.ObjectId(storefrontId);
+    });
+    if (!storefront) throw new CustomError(404, "Storefront not found");
+    filter.storefrontId = storefront._id;
+  }
+  if (saleType) {
+    if (!["storefront", "direct-sale"].includes(saleType)) {
+      throw new CustomError(400, "Invalid sale type. Allowed values: storefront, direct-sale");
     }
+    filter.saleType = saleType;
+  }
+  Object.assign(filter, createDateFilter(req.query, "createdAt", false));
+  return { filter, storefront, isCashier };
+}
 
-    // Add saleType filter if provided
-    if (saleType !== undefined && saleType !== "") {
-      const validSaleTypes = ["storefront", "direct-sale"];
-      if (!validSaleTypes.includes(saleType)) {
-        return next(
-          new CustomError(
-            400,
-            `Invalid sale type. Allowed values: ${validSaleTypes.join(", ")}`,
-          ),
-        );
-      }
-      filter.saleType = saleType;
+export const getProductSalesOrders = asyncErrorHandler(async (req, res) => {
+  const { filter, isCashier } = await productSalesScope(req);
+  const { inventoryId, unitPrice, buyingPrice } = req.query;
+  if (!mongoose.isObjectIdOrHexString(inventoryId)) {
+    throw new CustomError(400, "A valid inventory ID is required.");
+  }
+  if (isCashier && buyingPrice !== undefined) {
+    throw new CustomError(403, "Buying price filters are not available to cashiers.");
+  }
+  const item = { inventoryId };
+  for (const [key, value] of Object.entries({ unitPrice, buyingPrice })) {
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value.trim() || !Number.isFinite(Number(value)) || Number(value) < 0) {
+      throw new CustomError(400, "Invalid product price.");
     }
+    item[key] = Number(value);
+  }
+  // Match prices on the same line as the product, keeping the full receipt for View.
+  filter.ordersProducts = { $elemMatch: item };
+  const page = Number(req.query.page ?? 1);
+  const limit = Number(req.query.limit ?? 100);
+  if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new CustomError(400, "Invalid page or limit.");
+  }
 
-    // Add date range filter using dateFilter utility
-    let parsedStartDate = null;
-    let parsedEndDate = null;
-    try {
-      const dateFilter = createDateFilter(req.query, "createdAt", false);
-      Object.assign(filter, dateFilter);
+  const query = Order.find(filter)
+    .sort({ createdAt: -1, _id: -1 })
+    .skip((page - 1) * limit)
+    .limit(limit)
+    .populate("storefrontId", "locationName locationCode")
+    .populate({
+      path: "ordersProducts.inventoryId",
+      select: "productName productCode SKU",
+      options: { lean: true }, // Keep inventory profit virtuals out of the order report.
+    })
+    .populate("creditPersonId", "name phone")
+    .populate("soldBy", "name role");
+  if (isCashier) query.select("-ordersProducts.buyingPrice");
+  const [orders, total] = await Promise.all([query, Order.countDocuments(filter)]);
+  res.json({
+    success: true,
+    message: "Product orders fetched successfully",
+    data: orders,
+    pagination: {
+      currentPage: page,
+      totalPages: Math.ceil(total / limit) || 1,
+      totalItems: total,
+      itemsPerPage: limit,
+    },
+  });
+});
 
-      // Extract parsed dates from the filter for response
-      if (dateFilter.createdAt) {
-        if (dateFilter.createdAt.$gte) {
-          parsedStartDate = dateFilter.createdAt.$gte;
-        }
-        if (dateFilter.createdAt.$lte) {
-          parsedEndDate = dateFilter.createdAt.$lte;
-        }
-      }
-    } catch (error) {
-      // If it's a CustomError, pass it to error handler
-      if (error instanceof CustomError) {
-        return next(error);
-      }
-      // For other errors, wrap and pass
-      return next(new CustomError(400, error.message || "Invalid date filter"));
-    }
+export const getProductSalesReportByStorefrontId = asyncErrorHandler(
+  async (req, res) => {
+    const { filter, storefront, isCashier } = await productSalesScope(req);
+    const { $gte: parsedStartDate, $lte: parsedEndDate } = filter.createdAt ?? {};
 
     // Aggregate product sales statistics
     const productSalesReport = await Order.aggregate([

@@ -4,6 +4,7 @@ import {
   getPaymentMethodReportByStorefrontId,
   getCreditSaleReportByStorefrontId,
   getProductSalesReportByStorefrontId,
+  getProductSalesOrders,
   getCreditPersonaProductReport,
   getSaleProductsAnalyticsByCreditPerson,
 } from "../controllers/saleReport.controller.js";
@@ -46,6 +47,13 @@ router.get(
   protect,
   permissionGranted("owner", "admin", "cashier"),
   getProductSalesReportByStorefrontId
+);
+
+router.get(
+  "/sale-report/products/orders",
+  protect,
+  permissionGranted("owner", "admin", "cashier"),
+  getProductSalesOrders
 );
 
 // Credit persona product report
