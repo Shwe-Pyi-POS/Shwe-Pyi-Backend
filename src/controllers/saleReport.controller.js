@@ -717,7 +717,14 @@ export const getCreditSaleReportByStorefrontId = asyncErrorHandler(
 // Get product/stock sales statistics for a specific storefront or all storefronts
 export const getProductSalesReportByStorefrontId = asyncErrorHandler(
   async (req, res, next) => {
-    const { storefrontId, saleType } = req.query;
+    const { storefrontId: requestedId, saleType } = req.query;
+    const isCashier = req.user.role === "cashier";
+    // Only cashiers without an assignment can choose a storefront or omit it for all.
+    const assignedId = isCashier ? req.user.locationId?.toString() : undefined;
+    if (assignedId && requestedId !== undefined && requestedId !== assignedId) {
+      return next(new CustomError(403, "Sale statistics require your assigned storefront."));
+    }
+    const storefrontId = assignedId ?? requestedId;
 
     let storefront = null;
 
@@ -732,6 +739,7 @@ export const getProductSalesReportByStorefrontId = asyncErrorHandler(
       storefront = await LocationProfile.findOne({
         _id: storefrontId,
         type: "storefront",
+        ...(isCashier && { status: "active" }),
         isDeleted: false,
       });
 
@@ -803,12 +811,12 @@ export const getProductSalesReportByStorefrontId = asyncErrorHandler(
           },
         },
       },
-      // Group by inventoryId + buyingPrice + unitPrice to show separate entries for different prices
+      // Cashiers see one row per product and selling price, regardless of unit cost.
       {
         $group: {
           _id: {
             inventoryId: "$ordersProducts.inventoryId",
-            buyingPrice: "$ordersProducts.buyingPrice",
+            ...(!isCashier && { buyingPrice: "$ordersProducts.buyingPrice" }),
             unitPrice: "$ordersProducts.unitPrice",
           },
           totalQuantity: { $sum: "$ordersProducts.effectiveBaseQty" },
@@ -872,10 +880,9 @@ export const getProductSalesReportByStorefrontId = asyncErrorHandler(
           subCategory: "$inventory.subCategory",
           brand: "$inventory.brand",
           unitOfMeasure: "$inventory.unitOfMeasure",
-          buyingPrice: "$_id.buyingPrice",
+          ...(!isCashier && { buyingPrice: "$_id.buyingPrice", totalBuyingCost: 1 }),
           totalQuantity: 1,
           totalRevenue: 1,
-          totalBuyingCost: 1,
           orderCount: 1,
           averageUnitPrice: { $round: ["$_id.unitPrice", 2] },
           minUnitPrice: 1,
@@ -925,8 +932,10 @@ export const getProductSalesReportByStorefrontId = asyncErrorHandler(
           totalQuantity: totals.totalQuantity,
           totalRevenue: totals.totalRevenue,
           totalUniqueProducts: totals.totalUniqueProducts,
-          totalBuyingCost: totals.totalBuyingCost,
-          totalProfit: totals.totalProfit,
+          ...(!isCashier && {
+            totalBuyingCost: totals.totalBuyingCost,
+            totalProfit: totals.totalProfit,
+          }),
         },
         products: productSalesReport,
       },

@@ -17,7 +17,7 @@ const router = express.Router();
 router.get(
   "/sale-report",
   protect,
-  permissionGranted("owner", "admin", "cashier"),
+  permissionGranted("owner", "admin"),
   getSaleReportByStorefrontId
 );
 
@@ -26,7 +26,7 @@ router.get(
 router.get(
   "/sale-report/paid-orders",
   protect,
-  permissionGranted("owner", "admin", "cashier"),
+  permissionGranted("owner", "admin"),
   getPaymentMethodReportByStorefrontId
 );
 
@@ -35,7 +35,7 @@ router.get(
 router.get(
   "/sale-report/credit-orders",
   protect,
-  permissionGranted("owner", "admin", "cashier"),
+  permissionGranted("owner", "admin"),
   getCreditSaleReportByStorefrontId
 );
 
